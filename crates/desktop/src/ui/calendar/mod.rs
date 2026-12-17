@@ -4,7 +4,7 @@ pub mod layout;
 use crate::app::{App, Message};
 use iced::{
     Element, Fill, Task,
-    widget::{canvas as canvas_widget, operation, scrollable},
+    widget::{button, canvas as canvas_widget, container, operation, scrollable},
 };
 
 const SCROLL_ID: &str = "calendar";
@@ -29,11 +29,28 @@ pub fn scroll_to_time(time: chrono::DateTime<chrono::Utc>) -> Task<Message> {
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
-    scrollable(
-        canvas_widget(canvas::Calendar { app })
-            .width(Fill)
-            .height(layout::HEIGHT),
-    )
+    let canvas = canvas_widget(canvas::Calendar { app })
+        .width(Fill)
+        .height(layout::HEIGHT);
+    let menu = app.frame_menu.map(|(selection, position)| {
+        (
+            position,
+            container(
+                button("Delete")
+                    .padding([6, 14])
+                    .style(button::danger)
+                    .on_press(Message::DeleteFrame(selection)),
+            )
+            .padding(4)
+            .style(container::rounded_box)
+            .into(),
+        )
+    });
+    scrollable(super::popover::context_menu(
+        canvas,
+        menu,
+        Message::DismissFrameMenu,
+    ))
     .id(SCROLL_ID)
     .height(Fill)
     .into()

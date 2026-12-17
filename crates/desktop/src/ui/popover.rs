@@ -1,22 +1,46 @@
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer, widget};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 
-pub fn above<'a, Message: 'a>(
+pub fn above<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
     popup: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     Element::new(Popover {
         content: content.into(),
         popup,
+        placement: Placement::Above,
+        dismiss: None,
     })
+}
+
+pub fn context_menu<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    menu: Option<(Point, Element<'a, Message>)>,
+    dismiss: Message,
+) -> Element<'a, Message> {
+    let (position, popup) = menu.unzip();
+    Element::new(Popover {
+        content: content.into(),
+        popup,
+        placement: Placement::At(position.unwrap_or(Point::ORIGIN)),
+        dismiss: Some(dismiss),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    Above,
+    At(Point),
 }
 
 struct Popover<'a, Message> {
     content: Element<'a, Message>,
     popup: Option<Element<'a, Message>>,
+    placement: Placement,
+    dismiss: Option<Message>,
 }
 
-impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Popover<'_, Message> {
+impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Popover<'_, Message> {
     fn children(&self) -> Vec<widget::Tree> {
         let mut children = vec![widget::Tree::new(&self.content)];
         if let Some(popup) = &self.popup {
@@ -133,6 +157,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Popover<'_, Messa
             content: self.popup.as_mut()?,
             tree: &mut tree.children[1],
             anchor: layout.position() + translation,
+            placement: self.placement,
+            dismiss: self.dismiss.as_ref(),
         })))
     }
 }
@@ -141,21 +167,30 @@ struct Popup<'a, 'b, Message> {
     content: &'b mut Element<'a, Message>,
     tree: &'b mut widget::Tree,
     anchor: Point,
+    placement: Placement,
+    dismiss: Option<&'b Message>,
 }
 
-impl<Message> overlay::Overlay<Message, iced::Theme, iced::Renderer> for Popup<'_, '_, Message> {
+impl<Message: Clone> overlay::Overlay<Message, iced::Theme, iced::Renderer>
+    for Popup<'_, '_, Message>
+{
     fn layout(&mut self, renderer: &iced::Renderer, bounds: Size) -> layout::Node {
         let node = self.content.as_widget_mut().layout(
             self.tree,
             renderer,
             &layout::Limits::new(Size::ZERO, bounds),
         );
-        let x = self
-            .anchor
-            .x
-            .min((bounds.width - node.size().width).max(0.0));
-        let y = (self.anchor.y - node.size().height).max(0.0);
-        node.move_to(Point::new(x, y))
+        let size = node.size();
+        let position = match self.placement {
+            Placement::Above => Point::new(self.anchor.x, self.anchor.y - size.height),
+            Placement::At(point) => self.anchor + Vector::new(point.x, point.y),
+        };
+        node.move_to(Point::new(
+            position.x.clamp(0.0, (bounds.width - size.width).max(0.0)),
+            position
+                .y
+                .clamp(0.0, (bounds.height - size.height).max(0.0)),
+        ))
     }
 
     fn draw(
@@ -186,6 +221,18 @@ impl<Message> overlay::Overlay<Message, iced::Theme, iced::Renderer> for Popup<'
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
+        let inside = cursor.is_over(layout.bounds());
+        if let Some(dismiss) = self.dismiss {
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(_)) if !inside => {
+                    shell.publish(dismiss.clone());
+                }
+                Event::Mouse(mouse::Event::WheelScrolled { .. }) => {
+                    shell.publish(dismiss.clone());
+                }
+                _ => {}
+            }
+        }
         self.content.as_widget_mut().update(
             self.tree,
             event,
@@ -196,6 +243,12 @@ impl<Message> overlay::Overlay<Message, iced::Theme, iced::Renderer> for Popup<'
             shell,
             &layout.bounds(),
         );
+        if self.dismiss.is_some()
+            && inside
+            && matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
+        {
+            shell.capture_event();
+        }
     }
 
     fn mouse_interaction(

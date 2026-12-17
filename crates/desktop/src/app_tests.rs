@@ -135,15 +135,24 @@ fn adding_task_selects_it_only_when_paused_and_save_succeeds() {
         let mut app = ready_app();
         let mut tracker = Tracker::new(Snapshot::default());
         let original_id = tracker.add_task("Original").unwrap();
-        if running {
-            tracker.start(original_id, Utc::now()).unwrap();
+        let start = Utc::now() - chrono::Duration::minutes(10);
+        tracker.start(original_id, start).unwrap();
+        if !running {
+            tracker.pause(start + chrono::Duration::minutes(5)).unwrap();
         }
         app.snapshot = tracker.into_snapshot();
         app.selected = Some(app.snapshot.tasks[0].clone());
+        let selection = if running {
+            FrameSelection::Active(original_id, start)
+        } else {
+            FrameSelection::Completed(app.snapshot.frames[0].id)
+        };
+        let _ = app.update(Message::SelectFrame(selection));
         app.new_task_name = "New".into();
         let _ = app.update(Message::AddTask);
         let _ = app.update(Message::Stored(Err("Save failed".into())));
         assert_eq!(app.selected.as_ref().unwrap().id, original_id);
+        assert_eq!(app.selected_frame, Some(selection));
         assert_eq!(app.new_task_name, "New");
 
         let _ = app.update(Message::AddTask);
@@ -154,7 +163,49 @@ fn adding_task_selects_it_only_when_paused_and_save_succeeds() {
             app.selected.as_ref().unwrap().id,
             if running { original_id } else { new_id }
         );
+        assert_eq!(app.selected_frame, running.then_some(selection));
         assert!(app.new_task_name.is_empty());
+    }
+}
+
+#[test]
+fn switching_tasks_from_the_popup_clears_the_frame_details() {
+    for running in [false, true] {
+        let mut app = ready_app();
+        let mut tracker = Tracker::new(Snapshot::default());
+        let original = tracker.add_task("Original").unwrap();
+        let other = tracker.add_task("Other").unwrap();
+        let now = app.now.with_timezone(&Utc);
+        let start = now - chrono::Duration::minutes(10);
+        tracker.start(original, start).unwrap();
+        if !running {
+            tracker.pause(start + chrono::Duration::minutes(5)).unwrap();
+        }
+        app.snapshot = tracker.into_snapshot();
+        app.selected = Some(app.snapshot.tasks[0].clone());
+        let selection = if running {
+            FrameSelection::Active(original, start)
+        } else {
+            FrameSelection::Completed(app.snapshot.frames[0].id)
+        };
+        let _ = app.update(Message::SelectFrame(selection));
+        let _ = app.update(Message::EditFrameTime(FrameField::Start));
+        let _ = app.update(Message::ToggleTaskMenu);
+        let _ = app.update(Message::MenuSubmit);
+
+        if running {
+            assert!(app.busy);
+            assert_eq!(app.selected_frame, Some(selection));
+            let mut tracker = Tracker::new(app.snapshot.clone());
+            tracker.start(other, now).unwrap();
+            assert!(app.update(stored(tracker.into_snapshot())).units() > 0);
+            assert_eq!(app.snapshot.frames[0].task_id, original);
+            assert_eq!(app.snapshot.active.as_ref().unwrap().task_id, other);
+        }
+        assert_eq!(app.selected.as_ref().unwrap().id, other);
+        assert_eq!(app.snapshot.frames.len(), 1);
+        assert!(app.selected_frame.is_none());
+        assert!(app.editing_frame_field.is_none());
     }
 }
 
@@ -167,6 +218,49 @@ fn calendar_state(tree: &Tree, tag: tree::Tag) -> Option<*const ()> {
     tree.children
         .iter()
         .find_map(|child| calendar_state(child, tag))
+}
+
+#[test]
+fn frame_menu_and_deletion_preserve_calendar_scroll_state() {
+    let mut app = ready_app();
+    let mut tracker = Tracker::new(Snapshot::default());
+    let task = tracker.add_task("Work").unwrap();
+    let start = app.now.with_timezone(&Utc) - chrono::Duration::minutes(10);
+    tracker.start(task, start).unwrap();
+    app.snapshot = tracker.into_snapshot();
+    let frame = FrameSelection::Active(task, start);
+    let _ = app.update(Message::SelectFrame(frame));
+
+    let tag = Tree::new(ui::calendar::view(&app).as_widget()).tag;
+    let mut tree = Tree::new(ui::main_window::view(&app).as_widget());
+    let original = calendar_state(&tree, tag).unwrap();
+    let open = Message::OpenFrameMenu(frame, iced::Point::new(100.0, 200.0));
+
+    let _ = app.update(open.clone());
+    assert!(app.frame_menu.is_some());
+    tree.diff(ui::main_window::view(&app).as_widget());
+    assert_eq!(calendar_state(&tree, tag), Some(original));
+    let _ = app.update(Message::Escape);
+    assert!(app.frame_menu.is_none());
+    assert_eq!(app.update(Message::DeleteFrame(frame)).units(), 0);
+
+    let _ = app.update(open.clone());
+    assert!(app.update(Message::DeleteFrame(frame)).units() > 0);
+    assert!(app.frame_menu.is_none());
+    assert_eq!(app.selected_frame, Some(frame));
+    let _ = app.update(Message::Stored(Err("Storage failed".into())));
+    assert_eq!(app.selected_frame, Some(frame));
+    assert!(app.snapshot.active.is_some());
+
+    let _ = app.update(open);
+    let _ = app.update(Message::DeleteFrame(frame));
+    let mut snapshot = app.snapshot.clone();
+    snapshot.active = None;
+    assert_eq!(app.update(stored(snapshot)).units(), 0);
+    assert!(app.selected_frame.is_none());
+    assert!(app.snapshot.active.is_none());
+    tree.diff(ui::main_window::view(&app).as_widget());
+    assert_eq!(calendar_state(&tree, tag), Some(original));
 }
 
 #[test]

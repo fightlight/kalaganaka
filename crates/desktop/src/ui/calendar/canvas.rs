@@ -20,17 +20,19 @@ impl canvas::Program<Message> for Calendar<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        if !matches!(
-            event,
-            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-        ) {
-            return None;
-        }
         if !self.app.ready() {
             return None;
         }
-        self.hit_frame(bounds, cursor)
-            .map(|frame| canvas::Action::publish(Message::SelectFrame(frame)).and_capture())
+        let message = match event {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                Message::SelectFrame(self.hit_frame(bounds, cursor)?)
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                Message::OpenFrameMenu(self.hit_frame(bounds, cursor)?, cursor.position_in(bounds)?)
+            }
+            _ => return None,
+        };
+        Some(canvas::Action::publish(message).and_capture())
     }
 
     fn mouse_interaction(
@@ -246,6 +248,54 @@ impl Calendar<'_> {
                 color: pair.text,
                 ..Default::default()
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ViewMode;
+    use iced::widget::canvas::Program;
+    use tracking_core::{Snapshot, Tracker};
+
+    #[test]
+    fn right_click_targets_the_frame_at_the_pointer_in_day_and_week_views() {
+        let (mut app, _) = App::new();
+        app.loaded = true;
+        app.busy = false;
+        app.date = chrono::NaiveDate::from_ymd_opt(2026, 11, 5).unwrap();
+        let start = layout::day_start(app.date).unwrap() + chrono::Duration::hours(9);
+        let end = start + chrono::Duration::minutes(30);
+        let mut tracker = Tracker::new(Snapshot::default());
+        let task = tracker.add_task("Work").unwrap();
+        tracker.add_frame(task, start, end, end).unwrap();
+        app.snapshot = tracker.into_snapshot();
+        let selection = FrameSelection::Completed(app.snapshot.frames[0].id);
+        let bounds = Rectangle::new(Point::new(20.0, 40.0), Size::new(758.0, layout::HEIGHT));
+        let click = canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
+
+        for mode in [ViewMode::Day, ViewMode::Week] {
+            app.mode = mode;
+            let dates = layout::dates(app.date, mode);
+            let index = dates.iter().position(|date| *date == app.date).unwrap();
+            let width = (bounds.width - layout::GUTTER) / dates.len() as f32;
+            let x = layout::GUTTER + (index as f32 + 0.5) * width;
+            let y = layout::y(layout::minute(start)) + 5.0;
+            let calendar = Calendar { app: &app };
+            let cursor = mouse::Cursor::Available(Point::new(bounds.x + x, bounds.y + y));
+            let (message, _, status) = calendar
+                .update(&mut (), &click, bounds, cursor)
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                message,
+                Some(Message::OpenFrameMenu(target, position))
+                    if target == selection && position == Point::new(x, y)
+            ));
+            assert_eq!(status, iced::event::Status::Captured);
+            let empty = mouse::Cursor::Available(Point::new(bounds.x + x, bounds.y + 10.0));
+            assert!(calendar.update(&mut (), &click, bounds, empty).is_none());
         }
     }
 }

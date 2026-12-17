@@ -3,6 +3,11 @@
 Generated from Git commits using git-cliff. Do not edit entries by hand.
 Unreleased entries include committed changes only.
 
+## [v0.4.0](https://github.com/fightlight/kalaganaka/releases/tag/v0.4.0) - 2026-12-17
+
+### Features
+
+- **frames:** Add calendar deletion and clear details on task switches ([9dbdba6](https://github.com/fightlight/kalaganaka/commit/9dbdba682a57a60cb01b08633f8b0cfedcfe3968))
 ## [v0.3.0](https://github.com/fightlight/kalaganaka/releases/tag/v0.3.0) - 2026-11-09
 
 ### Features
@@ -16,6 +21,13 @@ Unreleased entries include committed changes only.
 ### Maintenance
 
 - Share frame selection lookup ([0ee48ae](https://github.com/fightlight/kalaganaka/commit/0ee48ae01b98b9e9d376b4b012aaa87879ff73c4))
+- **release:** Prepare v0.3.0 ([fbff55e](https://github.com/fightlight/kalaganaka/commit/fbff55ea9e806f350754f0e1ac56674080433459))
+
+### Other changes
+
+- Merge pull request #2 from fightlight/release/v0.3.0
+
+chore(release): prepare v0.3.0 ([363b4f3](https://github.com/fightlight/kalaganaka/commit/363b4f3cbb9681094eb500be00564615488af521))
 ## [v0.2.0](https://github.com/fightlight/kalaganaka/releases/tag/v0.2.0) - 2026-11-07
 
 ### Features
