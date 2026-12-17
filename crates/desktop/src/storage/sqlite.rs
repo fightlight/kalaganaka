@@ -1,9 +1,10 @@
 use crate::settings::Settings;
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 use tracking_core::{
-    ActiveSession, FrameMetadata, Snapshot, Task, TimeFrame, repository::Repository,
+    ActiveSession, FrameMetadata, FrameSelection, Snapshot, Task, TimeFrame, TrackingError,
+    repository::Repository,
 };
 use uuid::Uuid;
 
@@ -14,8 +15,12 @@ mod tests;
 pub struct SqliteRepository(Connection);
 
 impl SqliteRepository {
-    fn read_tags<P: rusqlite::Params>(&self, sql: &str, params: P) -> Result<Vec<String>, String> {
-        let mut statement = self.0.prepare(sql).map_err(|error| error.to_string())?;
+    fn read_tags<P: rusqlite::Params>(
+        connection: &Connection,
+        sql: &str,
+        params: P,
+    ) -> Result<Vec<String>, String> {
+        let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
         let rows = statement
             .query_map(params, |row| row.get(0))
             .map_err(|error| error.to_string())?;
@@ -96,27 +101,56 @@ impl SqliteRepository {
             .map_err(|error| error.to_string())?;
         Ok(())
     }
-}
 
-fn parse_id(value: String) -> Result<Uuid, String> {
-    Uuid::parse_str(&value).map_err(|error| error.to_string())
-}
-fn parse_time(value: String) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(&value)
-        .map(|time| time.with_timezone(&Utc))
-        .map_err(|error| error.to_string())
-}
-fn timestamp(value: DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(SecondsFormat::Nanos, true)
-}
-
-impl Repository for SqliteRepository {
-    type Error = String;
-
-    fn load(&self) -> Result<Snapshot, String> {
-        let mut snapshot = Snapshot::default();
-        let mut statement = self
+    pub fn delete_frame(&mut self, frame: FrameSelection) -> Result<Snapshot, String> {
+        let transaction = self
             .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let deleted = match frame {
+            FrameSelection::Completed(id) => {
+                let id = id.to_string();
+                transaction
+                    .execute("DELETE FROM frame_tags WHERE frame_id = ?1", [&id])
+                    .map_err(|error| error.to_string())?;
+                transaction
+                    .execute("DELETE FROM time_frames WHERE id = ?1", [&id])
+                    .map_err(|error| error.to_string())?
+            }
+            FrameSelection::Active(task, started_at) => {
+                // Older databases may store the same instant with different precision.
+                let active: Option<(String, String)> = transaction
+                    .query_row(
+                        "SELECT task_id, started_at FROM active_session WHERE singleton = 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|error| error.to_string())?;
+                let (stored_task, stored_start) =
+                    active.ok_or_else(|| TrackingError::UnknownFrame.to_string())?;
+                if parse_id(stored_task)? != task || parse_time(stored_start)? != started_at {
+                    return Err(TrackingError::UnknownFrame.to_string());
+                }
+                transaction
+                    .execute("DELETE FROM active_tags", [])
+                    .map_err(|error| error.to_string())?;
+                transaction
+                    .execute("DELETE FROM active_session WHERE singleton = 1", [])
+                    .map_err(|error| error.to_string())?
+            }
+        };
+        if deleted == 0 {
+            return Err(TrackingError::UnknownFrame.to_string());
+        }
+        let snapshot = Self::load_snapshot(&transaction)?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        Ok(snapshot)
+    }
+
+    fn load_snapshot(connection: &Connection) -> Result<Snapshot, String> {
+        let mut snapshot = Snapshot::default();
+        let mut statement = connection
             .prepare("SELECT id, name, colour FROM tasks ORDER BY rowid")
             .map_err(|error| error.to_string())?;
         let rows = statement
@@ -136,8 +170,7 @@ impl Repository for SqliteRepository {
                 colour,
             });
         }
-        let mut statement = self
-            .0
+        let mut statement = connection
             .prepare(
                 "SELECT id, task_id, started_at, ended_at, description FROM time_frames ORDER BY started_at",
             )
@@ -155,7 +188,8 @@ impl Repository for SqliteRepository {
             .map_err(|error| error.to_string())?;
         for row in rows {
             let (id, task_id, start, end, description) = row.map_err(|error| error.to_string())?;
-            let tags = self.read_tags(
+            let tags = Self::read_tags(
+                connection,
                 "SELECT tag FROM frame_tags WHERE frame_id = ?1 ORDER BY rowid",
                 [&id],
             )?;
@@ -167,8 +201,7 @@ impl Repository for SqliteRepository {
                 metadata: FrameMetadata { tags, description },
             });
         }
-        let mut statement = self
-            .0
+        let mut statement = connection
             .prepare("SELECT task_id, started_at, description FROM active_session")
             .map_err(|error| error.to_string())?;
         let mut rows = statement.query([]).map_err(|error| error.to_string())?;
@@ -178,12 +211,36 @@ impl Repository for SqliteRepository {
                 started_at: parse_time(row.get(1).map_err(|error| error.to_string())?)?,
                 metadata: FrameMetadata {
                     description: row.get(2).map_err(|error| error.to_string())?,
-                    tags: self.read_tags("SELECT tag FROM active_tags ORDER BY rowid", [])?,
+                    tags: Self::read_tags(
+                        connection,
+                        "SELECT tag FROM active_tags ORDER BY rowid",
+                        [],
+                    )?,
                 },
             });
         }
-        snapshot.tags = self.read_tags("SELECT name FROM tags ORDER BY rowid", [])?;
+        snapshot.tags = Self::read_tags(connection, "SELECT name FROM tags ORDER BY rowid", [])?;
         Ok(snapshot)
+    }
+}
+
+fn parse_id(value: String) -> Result<Uuid, String> {
+    Uuid::parse_str(&value).map_err(|error| error.to_string())
+}
+fn parse_time(value: String) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(&value)
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|error| error.to_string())
+}
+fn timestamp(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+impl Repository for SqliteRepository {
+    type Error = String;
+
+    fn load(&self) -> Result<Snapshot, String> {
+        Self::load_snapshot(&self.0)
     }
 
     fn save(&mut self, snapshot: &Snapshot) -> Result<(), String> {

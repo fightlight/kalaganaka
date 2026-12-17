@@ -19,6 +19,7 @@ pub enum Command {
     AddTask(String),
     RenameTask(Uuid, String),
     SetFrameMetadata(tracking_core::FrameSelection, tracking_core::FrameMetadata),
+    DeleteFrame(tracking_core::FrameSelection),
     Start(Uuid, DateTime<Utc>),
     Pause(DateTime<Utc>),
     AddFrame {
@@ -40,16 +41,20 @@ pub enum Command {
 pub async fn execute(command: Command) -> Result<Data, String> {
     tokio::task::spawn_blocking(move || {
         let mut repository = sqlite::SqliteRepository::open(&crate::platform::paths::database()?)?;
-        let snapshot = repository.load()?;
         let mut settings = repository.load_settings()?;
         match command {
-            Command::Load => Ok(Data { snapshot, settings }),
+            Command::Load => Ok(Data {
+                snapshot: repository.load()?,
+                settings,
+            }),
             Command::SetTheme(theme) => {
+                let snapshot = repository.load()?;
                 settings.theme = theme;
                 repository.save_settings(settings)?;
                 Ok(Data { snapshot, settings })
             }
             Command::SetTaskLimit(limit) => {
+                let snapshot = repository.load()?;
                 if !(crate::settings::MIN_TASK_LIMIT..=crate::settings::MAX_TASK_LIMIT)
                     .contains(&limit)
                 {
@@ -59,8 +64,12 @@ pub async fn execute(command: Command) -> Result<Data, String> {
                 repository.save_settings(settings)?;
                 Ok(Data { snapshot, settings })
             }
+            Command::DeleteFrame(frame) => Ok(Data {
+                snapshot: repository.delete_frame(frame)?,
+                settings,
+            }),
             command => {
-                let mut tracker = Tracker::new(snapshot);
+                let mut tracker = Tracker::new(repository.load()?);
                 match command {
                     Command::AddTask(name) => {
                         tracker.add_task(&name).map_err(|error| error.to_string())?;
@@ -94,7 +103,10 @@ pub async fn execute(command: Command) -> Result<Data, String> {
                     } => tracker
                         .edit_frame(id, expected_active, start, end, now)
                         .map_err(|error| error.to_string())?,
-                    Command::Load | Command::SetTheme(_) | Command::SetTaskLimit(_) => {
+                    Command::Load
+                    | Command::SetTheme(_)
+                    | Command::SetTaskLimit(_)
+                    | Command::DeleteFrame(_) => {
                         unreachable!()
                     }
                 }

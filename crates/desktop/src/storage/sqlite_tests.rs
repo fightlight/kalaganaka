@@ -253,3 +253,90 @@ fn edited_frame_times_survive_reopening() {
     assert_eq!(reopened.frames, expected.frames);
     assert_eq!(reopened.tasks, expected.tasks);
 }
+
+#[test]
+fn deleting_a_tagged_completed_frame_preserves_other_frames_and_tags() {
+    let database = TestDatabase::new();
+    let mut repository = SqliteRepository::open(&database.path()).unwrap();
+    let mut tracker = Tracker::new(Snapshot::default());
+    let task = tracker.add_task("Work").unwrap();
+    let start: DateTime<Utc> = "2026-11-02T09:00:00Z".parse().unwrap();
+    let now = start + Duration::hours(1);
+    for offset in [0, 10] {
+        let from = start + Duration::minutes(offset);
+        tracker
+            .add_frame(task, from, from + Duration::minutes(5), now)
+            .unwrap();
+    }
+    let snapshot = tracker.into_snapshot();
+    let frame = FrameSelection::Completed(snapshot.frames[0].id);
+    let survivor = snapshot.frames[1].clone();
+    let mut tracker = Tracker::new(snapshot);
+    tracker
+        .set_metadata(
+            frame,
+            FrameMetadata {
+                tags: vec!["dev".into()],
+                description: "Removed frame".into(),
+            },
+        )
+        .unwrap();
+    repository.save(&tracker.into_snapshot()).unwrap();
+
+    let snapshot = repository.delete_frame(frame).unwrap();
+    assert_eq!(snapshot.frames, [survivor.clone()]);
+    assert_eq!(snapshot.tags, ["dev"]);
+    assert!(repository.delete_frame(frame).is_err());
+    drop(repository);
+
+    let reopened = SqliteRepository::open(&database.path())
+        .unwrap()
+        .load()
+        .unwrap();
+    assert_eq!(reopened.frames, [survivor]);
+    assert_eq!(reopened.tasks[0].id, task);
+}
+
+#[test]
+fn deleting_a_running_frame_checks_its_identity_and_discards_the_session() {
+    let database = TestDatabase::new();
+    let mut repository = SqliteRepository::open(&database.path()).unwrap();
+    let mut tracker = Tracker::new(Snapshot::default());
+    let task = tracker.add_task("Work").unwrap();
+    let start: DateTime<Utc> = "2026-11-02T09:00:00Z".parse().unwrap();
+    tracker.start(task, start).unwrap();
+    let current = FrameSelection::Active(task, start);
+    let metadata = FrameMetadata {
+        tags: vec!["dev".into()],
+        description: "Running frame".into(),
+    };
+    tracker.set_metadata(current, metadata.clone()).unwrap();
+    repository.save(&tracker.into_snapshot()).unwrap();
+    repository
+        .0
+        .execute(
+            "UPDATE active_session SET started_at = '2026-11-02T09:00:00Z'",
+            [],
+        )
+        .unwrap();
+
+    let stale = FrameSelection::Active(task, start - Duration::minutes(1));
+    assert!(repository.delete_frame(stale).is_err());
+    assert_eq!(
+        repository.load().unwrap().active.unwrap().metadata,
+        metadata
+    );
+    assert!(repository.delete_frame(current).unwrap().active.is_none());
+    drop(repository);
+
+    let repository = SqliteRepository::open(&database.path()).unwrap();
+    let reopened = repository.load().unwrap();
+    assert!(reopened.active.is_none());
+    assert!(reopened.frames.is_empty());
+    assert_eq!(reopened.tags, ["dev"]);
+    assert!(
+        SqliteRepository::read_tags(&repository.0, "SELECT tag FROM active_tags", [])
+            .unwrap()
+            .is_empty()
+    );
+}

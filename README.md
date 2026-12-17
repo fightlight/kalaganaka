@@ -18,6 +18,13 @@ between hours and minutes, and Escape or a click outside cancels. Running frames
 start edited. Edits retain the existing date and seconds and cannot overlap
 another frame. Invalid or ambiguous local times are rejected.
 
+Right-click a frame in Day or Week view and choose **Delete** to remove it.
+Deleting a running frame stops tracking and discards that session. Press Escape
+or click outside the menu to dismiss it.
+
+The Time Frame panel clears when the current task changes, including when a
+newly created task becomes current. Click a calendar frame to view its details again.
+
 Selected frames can have tags and a description, including while a session is
 running. Use the plus after the tags to search existing tags or add a new one;
 use the arrow keys and Enter or click a suggestion. Remove a tag with its ×

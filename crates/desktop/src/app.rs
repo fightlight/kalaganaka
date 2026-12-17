@@ -18,6 +18,9 @@ mod tests;
 pub enum Message {
     Stored(Result<Data, String>),
     SelectFrame(FrameSelection),
+    OpenFrameMenu(FrameSelection, iced::Point),
+    DismissFrameMenu,
+    DeleteFrame(FrameSelection),
     EditFrameTime(FrameField),
     FrameHourInput(String),
     FrameMinuteInput(String),
@@ -106,6 +109,7 @@ pub enum FrameField {
 pub struct App {
     pub snapshot: Snapshot,
     pub selected_frame: Option<FrameSelection>,
+    pub frame_menu: Option<(FrameSelection, iced::Point)>,
     pub editing_frame_field: Option<FrameField>,
     frame_time_hovered: bool,
     pub frame_hour_input: String,
@@ -121,6 +125,7 @@ pub struct App {
     pub description_draft: iced::widget::text_editor::Content,
     saving_metadata: Option<bool>,
     saving_frame: bool,
+    deleting_frame: bool,
     pub settings: Settings,
     pub selected: Option<tracking_core::Task>,
     pub new_task_name: String,
@@ -174,6 +179,7 @@ impl App {
             Self {
                 snapshot: Snapshot::default(),
                 selected_frame: None,
+                frame_menu: None,
                 editing_frame_field: None,
                 frame_time_hovered: false,
                 frame_hour_input: String::new(),
@@ -189,6 +195,7 @@ impl App {
                 description_draft: iced::widget::text_editor::Content::new(),
                 saving_metadata: None,
                 saving_frame: false,
+                deleting_frame: false,
                 settings: Settings::default(),
                 selected: None,
                 new_task_name: String::new(),
@@ -292,18 +299,29 @@ impl App {
 
     fn store(&mut self, command: Command) -> Task<Message> {
         self.busy = true;
+        self.frame_menu = None;
         self.adding_task = matches!(&command, Command::AddTask(_));
         self.renaming_task = matches!(&command, Command::RenameTask(..));
         self.saving_frame = matches!(&command, Command::EditFrame { .. });
+        self.deleting_frame = matches!(&command, Command::DeleteFrame(_));
         self.saving_task_limit = matches!(&command, Command::SetTaskLimit(_));
         self.error = None;
         Task::perform(storage::execute(command), Message::Stored)
+    }
+
+    fn select_frame(&mut self, frame: Option<FrameSelection>) {
+        self.selected_frame = frame;
+        self.editing_frame_field = None;
+        self.editing_tags = false;
+        self.editing_description = false;
+        self.tag_input.clear();
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Stored(result) => {
                 self.busy = false;
+                let deleting_frame = std::mem::take(&mut self.deleting_frame);
                 match result {
                     Ok(Data { snapshot, settings }) => {
                         if let Some(tags) = self.saving_metadata.take() {
@@ -319,6 +337,8 @@ impl App {
                         };
                         let tracking_changed =
                             identity(&self.snapshot.active) != identity(&snapshot.active);
+                        let follow_tracking =
+                            tracking_changed && !self.saving_frame && !deleting_frame;
                         if !self.loaded {
                             self.selected_frame = snapshot
                                 .active
@@ -341,6 +361,7 @@ impl App {
                         self.settings = settings;
                         self.recovered_session = !self.loaded && snapshot.active.is_some();
                         self.loaded = true;
+                        let previous_task = self.selected.as_ref().map(|task| task.id);
                         self.selected = snapshot
                             .active
                             .as_ref()
@@ -368,7 +389,23 @@ impl App {
                                 })
                             })
                             .cloned();
-                        if self.saving_frame {
+                        let task_switched = previous_task.is_some_and(|id| {
+                            self.selected.as_ref().is_some_and(|task| task.id != id)
+                        });
+                        if task_switched {
+                            self.select_frame(None);
+                        }
+                        if deleting_frame {
+                            if self
+                                .selected_frame
+                                .is_some_and(|frame| snapshot.frame(frame).is_none())
+                            {
+                                self.select_frame(None);
+                            }
+                            if snapshot.active.is_none() {
+                                self.confirm_quit = false;
+                            }
+                        } else if self.saving_frame {
                             if matches!(self.selected_frame, Some(FrameSelection::Active(..))) {
                                 self.selected_frame = snapshot.active.as_ref().map(|active| {
                                     FrameSelection::Active(active.task_id, active.started_at)
@@ -393,7 +430,7 @@ impl App {
                                 self.editing_frame_field = None;
                             }
                         }
-                        if tracking_changed && !self.saving_frame {
+                        if follow_tracking && !task_switched {
                             self.editing_tags = false;
                             self.editing_description = false;
                             self.tag_input.clear();
@@ -431,7 +468,7 @@ impl App {
                                 ui::calendar::scroll_to_time(start),
                             ]);
                         }
-                        if tracking_changed && !self.saving_frame {
+                        if follow_tracking {
                             self.now = Local::now();
                             return ui::calendar::scroll_to_now(self);
                         }
@@ -449,12 +486,19 @@ impl App {
                 self.adding_frame_task = false;
             }
             Message::SelectFrame(frame) if self.ready() => {
-                self.selected_frame = Some(frame);
-                self.editing_tags = false;
-                self.editing_description = false;
-                self.tag_input.clear();
-                self.editing_frame_field = None;
+                self.select_frame(Some(frame));
                 self.error = None;
+            }
+            Message::OpenFrameMenu(frame, position) if self.ready() => {
+                if self.snapshot.frame(frame).is_some() {
+                    self.frame_menu = Some((frame, position));
+                }
+            }
+            Message::DismissFrameMenu => self.frame_menu = None,
+            Message::DeleteFrame(frame) if self.ready() => {
+                if self.frame_menu.is_some_and(|(target, _)| target == frame) {
+                    return self.store(Command::DeleteFrame(frame));
+                }
             }
             Message::OpenAddFrame if self.ready() => {
                 if let Some(id) = self.add_frame_window {
@@ -935,6 +979,13 @@ impl App {
                 if self.snapshot.active.is_some() {
                     return self.store(Command::Start(task.id, Utc::now()));
                 }
+                if self
+                    .selected
+                    .as_ref()
+                    .is_none_or(|current| current.id != task.id)
+                {
+                    self.select_frame(None);
+                }
                 self.selected = Some(task);
             }
             Message::ToggleTaskMenu if self.ready() => {
@@ -991,6 +1042,9 @@ impl App {
                 self.editing_task = None;
             }
             Message::Escape => {
+                if self.frame_menu.take().is_some() {
+                    return Task::none();
+                }
                 self.new_task_name.clear();
                 self.search_index = 0;
                 if self.ready() {
@@ -1029,11 +1083,13 @@ impl App {
                 return self.store(Command::AddTask(self.new_task_name.clone()));
             }
             Message::ChangeView(mode) => {
+                self.frame_menu = None;
                 self.mode = mode;
                 self.now = Local::now();
                 return ui::calendar::scroll_to_now(self);
             }
             Message::Navigate(direction) => {
+                self.frame_menu = None;
                 let days = if self.mode == ViewMode::Day { 1 } else { 7 };
                 if let Some(date) = self
                     .date
@@ -1045,6 +1101,7 @@ impl App {
                 }
             }
             Message::Today => {
+                self.frame_menu = None;
                 self.now = Local::now();
                 self.date = self.now.date_naive();
                 return ui::calendar::scroll_to_now(self);
@@ -1054,6 +1111,7 @@ impl App {
                 return ui::calendar::scroll_to_now(self);
             }
             Message::WindowResized(id, size) if id == self.main_window => {
+                self.frame_menu = None;
                 self.main_window_width = size.width;
             }
             Message::OpenStatistics => {
